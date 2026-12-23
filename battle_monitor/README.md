@@ -322,6 +322,16 @@ Installer version: 0.19
 - Added **Save OCR misses**. When enabled, low-confidence crops plus OCR attempts are saved to `battle_monitor/ocr_failures/` so bad reads can become test samples instead of guesswork.
 - Added `battle_monitor/test_ocr_samples.py` for repeatable OCR accuracy checks against saved image samples and an `expected.json` file.
 
+### Measuring OCR quality
+
+Create a private `battle_monitor/ocr_samples/` folder with cropped screenshots from the actual game, then label every file in `expected.json`. Use an empty string for a **no-Pokémon** crop (menu/overworld/transition) so false positives fail the check:
+
+```json
+{"opponent_pikachu.png": "Pikachu", "empty_menu.png": ""}
+```
+
+Run `python battle_monitor/test_ocr_samples.py`. Missing images and an empty manifest now fail rather than reporting a misleading successful run. Do not commit gameplay captures without checking their privacy/licensing. This evaluator tries all OCR presets; live scan limits and timing must be measured separately.
+
 ## v32 UI and stale-detection notes
 
 - The left controls panel is scrollable, and the mouse wheel scrolls whichever side of the app the cursor is over.

@@ -237,7 +237,7 @@ class OcrSampleEvaluator:
                         best = match
             expected_norm = normalize_name(case.expected_name)
             matched_name = best.display_name if best else ""
-            passed = bool(best and normalize_name(matched_name) == expected_norm)
+            passed = (best is None) if not expected_norm else bool(best and normalize_name(matched_name) == expected_norm)
             results.append(OcrSampleResult(
                 image_path=case.image_path,
                 expected_name=case.expected_name,
