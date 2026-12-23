@@ -2668,7 +2668,12 @@ class BattleMonitorApp:
                         scan_items.append((idx, [(source, img)]))
 
                 remaining_calls = LIVE_OCR_CALL_LIMIT_PER_SCAN
-                for idx, variants in scan_items:
+                for item_index, (idx, variants) in enumerate(scan_items):
+                    # Reserve capacity for later slots, even if this one is blank
+                    # and offers many panel-crop variants.
+                    slots_remaining = len(scan_items) - item_index
+                    slot_budget = remaining_calls // slots_remaining
+                    remaining_calls -= slot_budget
                     attempts = []
                     best = None
                     best_preset = ""
@@ -2679,13 +2684,13 @@ class BattleMonitorApp:
                         # responsive and avoids doing many slow Tesseract calls.
                         stop_slot = False
                         for source, img in variants:
-                            # Reserve a small number of real calls per crop and
-                            # a global budget even when Tesseract returns blank.
-                            slot_calls = min(3, remaining_calls)
-                            remaining_calls -= slot_calls
-                            if not slot_calls:
+                            # Spend this slot's reserved calls across its crop
+                            # variants, rather than starving a second panel.
+                            crop_calls = min(3, slot_budget)
+                            slot_budget -= crop_calls
+                            if not crop_calls:
                                 break
-                            for attempt in self.ocr.iter_text_attempts(img, live=True, max_calls=slot_calls):
+                            for attempt in self.ocr.iter_text_attempts(img, live=True, max_calls=crop_calls):
                                 attempts.append(attempt)
                                 if attempt.text:
                                     match = self._match_auto_area_text(attempt.text, threshold, corrections, source) if auto_area_mode else self._match_precise_text(attempt.text, threshold, corrections, source)

@@ -80,6 +80,38 @@ def test_live_worker_budget_shared_across_slots_and_blank_reads(monkeypatch):
     assert all(r["attempts"] == [] for r in results)
 
 
+def test_live_auto_area_budget_reaches_both_panels_when_first_is_blank(monkeypatch):
+    engine, calls = fake_engine(monkeypatch, "")
+    class Capture:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+        def grab(self, monitor):
+            size = (monitor["width"], monitor["height"])
+            return SimpleNamespace(size=size, rgb=Image.new("RGB", size).tobytes())
+    monkeypatch.setattr(app_module.mss, "mss", Capture)
+    app = BattleMonitorApp.__new__(BattleMonitorApp)
+    seen_input_widths = []
+    real_attempts = engine.iter_text_attempts
+    def recorded_attempts(image, **kwargs):
+        seen_input_widths.append(image.width)
+        return real_attempts(image, **kwargs)
+    engine.iter_text_attempts = recorded_attempts
+    app.ocr = engine
+    app.scan_result_queue = queue.Queue()
+    app._match_auto_area_text = lambda *_: None
+    app.detect_nameplate_regions_from_image = lambda _: [Rect(0, 0, 80, 20), Rect(80, 30, 100, 20)]
+    app.auto_panel_scan_variants = lambda _img, panel: [
+        (f"crop_{n}", Image.new("RGB", (panel.w, panel.h))) for n in range(6)
+    ]
+    app._scan_worker(Rect(0, 0, 200, 80), [Rect(0, 0, 200, 80)], 90, {}, 1, True)
+    _, results, error = app.scan_result_queue.get_nowait()
+    assert error is None
+    assert [r["idx"] for r in results] == [1, 2]
+    assert all(r["capture_error"] is None for r in results)
+    assert len(calls) <= app_module.LIVE_OCR_CALL_LIMIT_PER_SCAN
+    assert {80, 100}.issubset(seen_input_widths)
+
+
 def test_watchdog_and_poll_do_not_overlap_stuck_worker(monkeypatch):
     app = BattleMonitorApp.__new__(BattleMonitorApp)
     jobs = []

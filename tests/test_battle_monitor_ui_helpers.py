@@ -23,7 +23,11 @@ def test_auto_scan_assigns_detected_panels_to_displayed_layout(monkeypatch, pane
     app.scan_result_queue = queue.Queue()
     app.detect_nameplate_regions_from_image = lambda _image: [Rect(0, i * 20, 20, 10) for i in range(panel_count)]
     app.auto_panel_scan_variants = lambda image, _panel: [("panel", image)]
-    app.ocr = SimpleNamespace(iter_text_attempts=lambda _image: iter(()))
+    calls = []
+    def fake_ocr(image, **kwargs):
+        calls.append(kwargs)
+        return iter(())
+    app.ocr = SimpleNamespace(iter_text_attempts=fake_ocr)
 
     class Grabber:
         def __enter__(self):
@@ -41,6 +45,8 @@ def test_auto_scan_assigns_detected_panels_to_displayed_layout(monkeypatch, pane
     assert error is None
     assert tick == 5
     assert [result["idx"] for result in results] == expected_slots
+    assert all(result["capture_error"] is None for result in results)
+    assert len(calls) == panel_count
 
 
 def window_app():
