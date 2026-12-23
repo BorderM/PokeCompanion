@@ -897,10 +897,13 @@ class BattleMonitorApp:
         self.game_region = new_region
         self.attached_window_title = window.get("title", "")
         self.window_match_text = window.get("match_text") or self.normalize_window_title(self.attached_window_title)
+        if region_changed or reset_name_regions or clear_detection:
+            self.invalidate_active_scan_for_layout_change()
         if reset_name_regions:
             # Window Region should only define the game/window bounds. Users then
             # add precise name boxes or a broad Name Area.
-            self.name_regions = []
+            self.single_name_region = None
+            self.double_name_regions = []
             self.name_scan_area = None
         elif region_size_changed and old_region:
             # Name regions and Name Area are relative to the attached window.
@@ -908,10 +911,15 @@ class BattleMonitorApp:
             # keep the relative regions unchanged so they follow automatically.
             sx = new_region.w / max(1, old_region.w)
             sy = new_region.h / max(1, old_region.h)
-            self.name_regions = [Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy))) for r in self.name_regions]
+            def scaled(r: Rect) -> Rect:
+                return Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy)))
+
+            if self.single_name_region:
+                self.single_name_region = scaled(self.single_name_region)
+            self.double_name_regions = [scaled(r) for r in self.double_name_regions]
             if self.name_scan_area:
-                r = self.name_scan_area
-                self.name_scan_area = Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy)))
+                self.name_scan_area = scaled(self.name_scan_area)
+        self.sync_active_name_regions()
 
         # Important: automatic window refresh happens while tracking.  Earlier
         # versions cleared current_keys on every refresh, which could leave the
@@ -1071,13 +1079,14 @@ class BattleMonitorApp:
         if not rect:
             self.status_var.set("Game region selection cancelled.")
             return
+        self.invalidate_active_scan_for_layout_change()
         self.game_region = rect
         self.attached_window_title = ""
         self.window_match_text = ""
-        # Game Region now defines only the capture bounds. Users add precise name
-        # boxes separately, which avoids random UI text being forced into a
-        # Pokémon name when no battle name is visible.
-        self.name_regions = []
+        # A new capture region starts a new crop configuration.
+        self.single_name_region = None
+        self.double_name_regions = []
+        self.sync_active_name_regions()
         self.name_scan_area = None
         self.current_keys.clear()
         self.slot_form_overrides.clear()
@@ -1113,6 +1122,7 @@ class BattleMonitorApp:
             max(1, min(rel.w, self.game_region.w - rel.x)),
             max(1, min(rel.h, self.game_region.h - rel.y)),
         )
+        self.invalidate_active_scan_for_layout_change()
         self.name_scan_area = rel
         self.current_keys.clear()
         self.slot_form_overrides.clear()
@@ -2616,7 +2626,7 @@ class BattleMonitorApp:
                     area_img = Image.frombytes("RGB", shot.size, shot.rgb)
                     panels = self.detect_nameplate_regions_from_image(area_img)
                     if panels:
-                        for slot_idx, panel in enumerate(panels):
+                        for slot_idx, panel in enumerate(panels, start=1 if len(panels) >= 2 else 0):
                             variants = [
                                 (f"detected_panel_{variant_name}@{panel.x},{panel.y}", crop)
                                 for variant_name, crop in self.auto_panel_scan_variants(area_img, panel)
@@ -4010,6 +4020,7 @@ class BattleMonitorApp:
         }
 
     def apply_profile_payload(self, payload: dict) -> None:
+        self.invalidate_active_scan_for_layout_change()
         game = payload.get("game_region")
         self.game_region = Rect.from_dict(game) if game else None
         legacy_name_regions = [Rect.from_dict(r) for r in payload.get("name_regions", [])]
