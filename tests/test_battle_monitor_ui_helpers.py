@@ -4,6 +4,7 @@ import queue
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BATTLE_MONITOR_DIR = PROJECT_ROOT / "battle_monitor"
@@ -14,6 +15,156 @@ for path in (PROJECT_ROOT, BATTLE_MONITOR_DIR):
 from battle_monitor_app import BattleMonitorApp, CONTROL_PANEL_WIDTH, LOW_CONFIDENCE_CLEAR_SCANS, sorted_name_regions
 from ocr_quality import TemporalMatchStabilizer
 from region_selector import Rect
+
+
+@pytest.mark.parametrize("panel_count, expected_slots", [(1, [0]), (2, [1, 2])])
+def test_auto_scan_assigns_detected_panels_to_displayed_layout(monkeypatch, panel_count, expected_slots):
+    app = BattleMonitorApp.__new__(BattleMonitorApp)
+    app.scan_result_queue = queue.Queue()
+    app.detect_nameplate_regions_from_image = lambda _image: [Rect(0, i * 20, 20, 10) for i in range(panel_count)]
+    app.auto_panel_scan_variants = lambda image, _panel: [("panel", image)]
+    calls = []
+    def fake_ocr(image, **kwargs):
+        calls.append(kwargs)
+        return iter(())
+    app.ocr = SimpleNamespace(iter_text_attempts=fake_ocr)
+
+    class Grabber:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def grab(self, _monitor):
+            return SimpleNamespace(size=(20, 40), rgb=bytes(20 * 40 * 3))
+
+    monkeypatch.setattr("battle_monitor_app.mss.mss", Grabber)
+    app._scan_worker(Rect(0, 0, 100, 100), [Rect(0, 0, 20, 40)], 80, {}, 5, True)
+    tick, results, error = app.scan_result_queue.get_nowait()
+    assert error is None
+    assert tick == 5
+    assert [result["idx"] for result in results] == expected_slots
+    assert all(result["capture_error"] is None for result in results)
+    assert len(calls) == panel_count
+
+
+def window_app():
+    app = BattleMonitorApp.__new__(BattleMonitorApp)
+    app.game_region = Rect(10, 20, 200, 100)
+    app.single_name_region = Rect(10, 10, 40, 10)
+    app.double_name_regions = [Rect(20, 20, 40, 10), Rect(20, 60, 40, 10)]
+    app.name_scan_area = Rect(0, 0, 100, 80)
+    app.sync_active_name_regions()
+    app.current_keys = {0: "pikachu"}
+    app.slot_form_overrides = {}
+    app.scan_histories = {}
+    app.ocr_stabilizer = TemporalMatchStabilizer()
+    app.slot_miss_counts = {}
+    app.auto_slot_pending = {}
+    app.last_slot_attempt_texts = {0: ["Pikachu"]}
+    app.last_slot_raw_texts = {0: "Pikachu"}
+    app.last_rendered_keys = ("old",)
+    app.last_debug_lines = []
+    app.render_detected = lambda *_args, **_kwargs: None
+    app.update_preview = lambda: None
+    app.preview_visible = SimpleNamespace(get=lambda: False)
+    app.scan_worker_active = True
+    app.active_scan_tick = 42
+    app.scan_result_queue = queue.Queue()
+    app.running = False
+    return app
+
+
+def test_window_selection_resets_authoritative_saved_crops_and_rejects_old_scan():
+    app = window_app()
+    app.apply_window_region({"rect": Rect(10, 20, 200, 100), "title": "new"}, reset_name_regions=True)
+    app.sync_active_name_regions()
+    assert app.single_name_region is None
+    assert app.double_name_regions == []
+    assert app.name_regions == []
+    assert app.name_region_slots == []
+    assert app.name_scan_area is None
+    assert app.active_scan_tick == 0
+    app.finish_scan(42, [{"idx": 0, "best": "old"}], None)
+    assert app.current_keys == {}
+
+
+def test_window_resize_scales_saved_crops_before_sync():
+    app = window_app()
+    app.apply_window_region({"rect": Rect(10, 20, 400, 200), "title": "same"}, clear_detection=False)
+    app.sync_active_name_regions()
+    assert app.single_name_region == Rect(20, 20, 80, 20)
+    assert app.double_name_regions == [Rect(40, 40, 80, 20), Rect(40, 120, 80, 20)]
+    assert app.name_regions == [app.single_name_region, *app.double_name_regions]
+    assert app.name_scan_area == Rect(0, 0, 200, 160)
+    assert app.active_scan_tick == 0
+
+
+def test_window_movement_keeps_saved_crops_and_cards_but_rejects_old_capture():
+    app = window_app()
+    app.apply_window_region({"rect": Rect(30, 40, 200, 100), "title": "same"}, clear_detection=False)
+    assert app.single_name_region == Rect(10, 10, 40, 10)
+    assert app.double_name_regions == [Rect(20, 20, 40, 10), Rect(20, 60, 40, 10)]
+    assert app.current_keys == {0: "pikachu"}
+    assert app.active_scan_tick == 0
+
+
+def test_unchanged_window_refresh_preserves_active_worker_and_card():
+    app = window_app()
+    app.apply_window_region({"rect": Rect(10, 20, 200, 100), "title": "same"}, clear_detection=False)
+    assert app.active_scan_tick == 42
+    assert app.scan_worker_active is True
+    assert app.current_keys == {0: "pikachu"}
+
+
+def test_manual_game_region_selection_resets_saved_crops_and_rejects_late_worker(monkeypatch):
+    app = window_app()
+    app.root = SimpleNamespace(withdraw=lambda: None, deiconify=lambda: None)
+    app.status_var = SimpleNamespace(set=lambda _value: None)
+    monkeypatch.setattr("battle_monitor_app.select_screen_region", lambda *_args: Rect(50, 60, 300, 150))
+    app.select_game_region()
+    app.sync_active_name_regions()
+    assert app.game_region == Rect(50, 60, 300, 150)
+    assert app.name_regions == []
+    assert app.single_name_region is None
+    assert app.double_name_regions == []
+    assert app.active_scan_tick == 0
+    app.finish_scan(42, [{"idx": 0, "best": "old"}], None)
+    assert app.current_keys == {}
+
+
+def test_profile_load_invalidates_in_flight_scan():
+    app = window_app()
+    app.threshold_var = SimpleNamespace(set=lambda _value: None)
+    app.dock_on_start = SimpleNamespace(set=lambda _value: None)
+    app.dock_position = SimpleNamespace(set=lambda _value: None)
+    app.ultra_compact = SimpleNamespace(set=lambda _value: None)
+    app.battle_slot_mode = SimpleNamespace(set=lambda _value: None)
+    app.auto_window_region = SimpleNamespace(set=lambda _value: None)
+    app.section_collapsed = {}
+    app.controls_visible = SimpleNamespace(get=lambda: True)
+    app.toggle_controls_panel = lambda: None
+    app.toggle_preview = lambda: None
+    app.scan_result_queue.put((42, [{"idx": 0, "best": "old"}], None))
+    app.apply_profile_payload({"game_region": Rect(100, 200, 200, 100).to_dict()})
+    assert app.active_scan_tick == 0
+    assert app.scan_worker_active is False
+    assert app.scan_result_queue.empty()
+    assert app.current_keys == {}
+    app.finish_scan(42, [{"idx": 0, "best": "old"}], None)
+    assert app.current_keys == {}
+
+
+def test_name_area_change_invalidates_in_flight_scan(monkeypatch):
+    app = window_app()
+    app.root = SimpleNamespace(withdraw=lambda: None, deiconify=lambda: None)
+    app.status_var = SimpleNamespace(set=lambda _value: None)
+    monkeypatch.setattr("battle_monitor_app.select_screen_region", lambda *_args: Rect(15, 25, 100, 50))
+    app.select_name_scan_area()
+    assert app.name_scan_area == Rect(5, 5, 100, 50)
+    assert app.active_scan_tick == 0
+    assert app.current_keys == {}
 
 
 def test_sorted_name_regions_orders_double_battle_slots_top_to_bottom():

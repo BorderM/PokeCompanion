@@ -19,13 +19,18 @@ from pokemon_repository import PokemonRepository
 
 def load_cases(samples_dir: Path, expected_path: Path) -> list[OcrSampleCase]:
     expected = json.loads(expected_path.read_text(encoding="utf-8"))
+    if not isinstance(expected, dict) or not expected:
+        raise ValueError("No labeled OCR samples in expected.json")
     cases: list[OcrSampleCase] = []
+    missing: list[str] = []
     for rel_path, expected_name in sorted(expected.items()):
         image_path = samples_dir / rel_path
         if image_path.exists():
             cases.append(OcrSampleCase(image_path=image_path, expected_name=str(expected_name)))
         else:
-            print(f"MISSING sample image: {image_path}")
+            missing.append(str(image_path))
+    if missing:
+        raise FileNotFoundError("Missing OCR sample image(s): " + ", ".join(missing))
     return cases
 
 
@@ -46,12 +51,16 @@ def main() -> int:
         print("Create it like: {\"sample.png\": \"Pikachu\"}")
         return 2
 
+    try:
+        cases = load_cases(samples_dir, expected_path)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"OCR sample validation failed: {exc}")
+        return 2
     ocr = OcrEngine(args.tesseract or None)
     if not ocr.available:
         print(ocr.diagnostic_message())
         return 2
     repo = PokemonRepository(PROJECT_ROOT)
-    cases = load_cases(samples_dir, expected_path)
     report = OcrSampleEvaluator(ocr, repo, min_score=args.min_score).evaluate(cases)
 
     print(f"OCR samples: {report.passed}/{report.total} passed ({report.accuracy:.2f}%)")

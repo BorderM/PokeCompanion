@@ -258,9 +258,21 @@ class PokemonRepository:
         # Fast path: exact normalized candidate. This fixes cases where OCR has
         # correctly read a name like "Heatmor" but the fuzzy path is unavailable
         # or overly conservative in a packaged build.
-        for value in candidates_to_try:
+        nameplate = re.sub(
+            r"\s+(?:LV|LEVEL)\s*\d{1,3}(?:\s+HP)?\s*$",
+            "", self._trim_after_battle_gender_marker(raw_text), flags=re.IGNORECASE,
+        )
+        for value in (normalized, cleaned, normalize_name(nameplate)):
             if value in self.candidate_to_key:
                 return self._make_match(value, 100.0, raw_text, normalized)
+
+        # Prefixes produced from a longer read are useful evidence, but are not
+        # an exact reading of the whole nameplate. Prefer the most specific form.
+        for value in sorted(candidates_to_try, key=len, reverse=True):
+            if value in self.candidate_to_key and (" " in value or " " not in normalized):
+                match = self._make_match(value, 90.0, raw_text, normalized)
+                if match and match.score >= min_score:
+                    return match
 
         # Do not fuzzy-match tiny fragments. When there is no Pokémon name on
         # screen, OCR often returns scraps like "1", "WW", "I WW", or short
@@ -281,35 +293,31 @@ class PokemonRepository:
             if len(first_letters) < 4 and levelish_rest:
                 return None
 
-        # Substring path: useful when a user selects the whole nameplate and OCR
-        # includes level/HP text along with the name. Prefer the longest matching
-        # Pokémon candidate to avoid short aliases winning.
-        for value in candidates_to_try:
-            if len(value) >= 4:
-                for candidate in sorted(self.candidates, key=len, reverse=True):
-                    if len(candidate) < 4:
-                        continue
-                    candidate_compact = re.sub(r"[^A-Z]", "", candidate)
-                    value_compact = re.sub(r"[^A-Z]", "", value)
-                    contains_full_candidate = candidate in value or (
-                        len(candidate_compact) >= 4 and candidate_compact in value_compact
-                    )
-                    is_strong_partial = (
-                        len(value_compact) >= 5
-                        and len(candidate_compact) >= 5
-                        and value_compact in candidate_compact
-                        and (len(value_compact) / max(1, len(candidate_compact))) >= 0.72
-                    )
-                    if contains_full_candidate or is_strong_partial:
-                        match = self._make_match(candidate, 98.0, raw_text, normalized)
-                        if match and match.score >= min_score:
-                            return match
+        # A name following unrelated words, or followed by unrecognized
+        # nameplate text, is not a standalone name. WRatio assigns these 90.
+        if any(
+            len(candidate) >= 4
+            and re.search(r"(?<![A-Z])" + re.escape(candidate) + r"(?![A-Z])", normalized)
+            and normalized != candidate
+            for candidate in self.candidates
+        ):
+            return None
+
+        words_in_read = normalized.split()
+        if any(
+            len(candidate) >= 5 and " " not in candidate
+            and candidate in word and len(word) - len(candidate) >= 3
+            for word in words_in_read for candidate in self.candidates
+        ):
+            return None
 
         best_candidate = None
         best_score = 0.0
         for value in candidates_to_try:
             if process and fuzz:
-                result = process.extractOne(value, self.candidates, scorer=fuzz.WRatio)
+                # WRatio boosts arbitrary partial/token overlaps (e.g. menu
+                # labels embedded in a form name) to nameplate-level scores.
+                result = process.extractOne(value, self.candidates, scorer=fuzz.ratio)
                 if not result:
                     continue
                 candidate, score, _idx = result

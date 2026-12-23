@@ -202,7 +202,7 @@ class OcrEngine:
             variants.append((f"nearest_inverted_threshold_{scale}x", ImageOps.invert(resized).point(lambda p: 255 if p > 130 else 0)))
         return variants
 
-    def iter_text_attempts(self, image: Image.Image):
+    def iter_text_attempts(self, image: Image.Image, *, live: bool = False, max_calls: Optional[int] = None):
         """Yield OCR attempts one at a time so callers can stop after a match.
 
         The earlier read_text() method waits for every crop/preset to finish.
@@ -221,7 +221,49 @@ class OcrEngine:
         # Keep config simple and Windows-safe. A broad whitelist is enough
         # because Pokémon matching happens against the local whitelist later.
         base_config = "--oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-"
-        for crop_name, crop in self.candidate_crops(image):
+        crops = self.candidate_crops(image)
+        calls = 0
+        # Live scans sample different regions first, then preprocessing choices,
+        # before retrying the same pixels with another page segmentation mode.
+        if live:
+            plans = []
+            for crop_name, crop in crops:
+                fast = crop_name.startswith("tight") or crop_name.startswith("name_text") or crop_name == "inner_name"
+                variants = self.preprocess_variants(crop, fast=fast)
+                # Rotate meaningful preprocessing choices across the first
+                # crops: masks, thresholded pixels and grayscale all get a
+                # chance before repeated PSM on the same representation.
+                priority = [i for i in (0, 3, 5, 1, 2, 4, 6, 7, 8) if i < len(variants)]
+                offset = len(plans) % len(priority)
+                plans.append((crop_name, [variants[i] for i in priority[offset:] + priority[:offset]], fast))
+            work = (
+                (crop_name, preset, img, cfg_name, config)
+                for cfg_name, config in [("psm7", f"--psm 7 {base_config}"), ("psm13", f"--psm 13 {base_config}"), ("psm8", f"--psm 8 {base_config}")]
+                for variant_idx in range(max((len(variants) for _, variants, _ in plans), default=0))
+                for crop_name, variants, fast in plans
+                if variant_idx < len(variants) and (cfg_name == "psm7" or fast)
+                for preset, img in [variants[variant_idx]]
+            )
+        else:
+            work = self._offline_text_work(crops, base_config)
+        for crop_name, preset, img, cfg_name, config in work:
+            if max_calls is not None and calls >= max_calls:
+                break
+            full_preset = f"{crop_name}/{preset}/{cfg_name}"
+            calls += 1  # Count actual invocations, including blanks and timeouts.
+            try:
+                text = pytesseract.image_to_string(img, config=config, timeout=OCR_TEXT_TIMEOUT_SECONDS)
+            except Exception as exc:
+                if not live:
+                    yield OcrAttempt("", f"{full_preset}:ERROR:{exc}")
+                continue
+            text = " ".join((text or "").split())
+            if text:
+                yield OcrAttempt(text, full_preset)
+
+    def _offline_text_work(self, crops, base_config):
+        """Preserve the exhaustive crop/variant/PSM order for sample evaluation."""
+        for crop_name, crop in crops:
             fast_crop = crop_name.startswith("tight") or crop_name.startswith("name_text") or crop_name == "inner_name"
             configs = [("psm7", f"--psm 7 {base_config}")]
             if fast_crop:
@@ -229,15 +271,7 @@ class OcrEngine:
                 configs.append(("psm8", f"--psm 8 {base_config}"))
             for preset, img in self.preprocess_variants(crop, fast=fast_crop):
                 for cfg_name, config in configs:
-                    full_preset = f"{crop_name}/{preset}/{cfg_name}"
-                    try:
-                        text = pytesseract.image_to_string(img, config=config, timeout=OCR_TEXT_TIMEOUT_SECONDS)
-                    except Exception as exc:
-                        yield OcrAttempt("", f"{full_preset}:ERROR:{exc}")
-                        continue
-                    text = " ".join((text or "").split())
-                    if text:
-                        yield OcrAttempt(text, full_preset)
+                    yield crop_name, preset, img, cfg_name, config
 
     def word_boxes(self, image: Image.Image) -> List[OcrWordBox]:
         """Return OCR word boxes for broad Name Area panel discovery.

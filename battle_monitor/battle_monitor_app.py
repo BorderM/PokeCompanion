@@ -121,6 +121,7 @@ WAITING_SCAN_INTERVAL_MS = 250
 FOLLOW_WINDOW_INTERVAL_MS = 300
 DEBUG_RENDER_INTERVAL_SEC = 2.5
 LIVE_OCR_ATTEMPT_LIMIT_PER_SLOT = 6
+LIVE_OCR_CALL_LIMIT_PER_SCAN = 9  # Blank/time-out text calls count across all slots.
 PREVIEW_REFRESH_EVERY_SCANS = 4
 MIN_MATCH_SCORE = 84
 # Name Area scans are intentionally stricter than precise Add Name crops.
@@ -334,6 +335,7 @@ class BattleMonitorApp:
         self.last_profile_save_time = 0.0
         self.last_docked_time = 0.0
         self.scan_worker_active = False
+        self.scan_worker_thread = None
         self.active_scan_tick = 0
         self.active_scan_started_at = 0.0
         self.last_scan_completed_at = 0.0
@@ -895,10 +897,13 @@ class BattleMonitorApp:
         self.game_region = new_region
         self.attached_window_title = window.get("title", "")
         self.window_match_text = window.get("match_text") or self.normalize_window_title(self.attached_window_title)
+        if region_changed or reset_name_regions or clear_detection:
+            self.invalidate_active_scan_for_layout_change()
         if reset_name_regions:
             # Window Region should only define the game/window bounds. Users then
             # add precise name boxes or a broad Name Area.
-            self.name_regions = []
+            self.single_name_region = None
+            self.double_name_regions = []
             self.name_scan_area = None
         elif region_size_changed and old_region:
             # Name regions and Name Area are relative to the attached window.
@@ -906,10 +911,15 @@ class BattleMonitorApp:
             # keep the relative regions unchanged so they follow automatically.
             sx = new_region.w / max(1, old_region.w)
             sy = new_region.h / max(1, old_region.h)
-            self.name_regions = [Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy))) for r in self.name_regions]
+            def scaled(r: Rect) -> Rect:
+                return Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy)))
+
+            if self.single_name_region:
+                self.single_name_region = scaled(self.single_name_region)
+            self.double_name_regions = [scaled(r) for r in self.double_name_regions]
             if self.name_scan_area:
-                r = self.name_scan_area
-                self.name_scan_area = Rect(int(r.x * sx), int(r.y * sy), max(1, int(r.w * sx)), max(1, int(r.h * sy)))
+                self.name_scan_area = scaled(self.name_scan_area)
+        self.sync_active_name_regions()
 
         # Important: automatic window refresh happens while tracking.  Earlier
         # versions cleared current_keys on every refresh, which could leave the
@@ -1069,13 +1079,14 @@ class BattleMonitorApp:
         if not rect:
             self.status_var.set("Game region selection cancelled.")
             return
+        self.invalidate_active_scan_for_layout_change()
         self.game_region = rect
         self.attached_window_title = ""
         self.window_match_text = ""
-        # Game Region now defines only the capture bounds. Users add precise name
-        # boxes separately, which avoids random UI text being forced into a
-        # Pokémon name when no battle name is visible.
-        self.name_regions = []
+        # A new capture region starts a new crop configuration.
+        self.single_name_region = None
+        self.double_name_regions = []
+        self.sync_active_name_regions()
         self.name_scan_area = None
         self.current_keys.clear()
         self.slot_form_overrides.clear()
@@ -1111,6 +1122,7 @@ class BattleMonitorApp:
             max(1, min(rel.w, self.game_region.w - rel.x)),
             max(1, min(rel.h, self.game_region.h - rel.y)),
         )
+        self.invalidate_active_scan_for_layout_change()
         self.name_scan_area = rel
         self.current_keys.clear()
         self.slot_form_overrides.clear()
@@ -1193,7 +1205,7 @@ class BattleMonitorApp:
         started before that change captured the old regions and must not be
         allowed to render after the user switches between Singles and Doubles.
         """
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.active_scan_tick = 0
         try:
             while not self.scan_result_queue.empty():
@@ -1411,7 +1423,7 @@ class BattleMonitorApp:
             docked = True
         self.running = True
         self.tracking_button_text.set("Stop")
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.active_scan_tick = 0
         self.active_scan_started_at = 0.0
         self.last_scan_completed_at = time.monotonic()
@@ -1683,7 +1695,7 @@ class BattleMonitorApp:
         # Mark any in-flight OCR result as stale. The worker thread may still
         # finish later, but it will be ignored instead of updating the UI.
         self.active_scan_tick = 0
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.scan_status_var.set("Stopped")
         if self.scan_watchdog_job:
             try:
@@ -1738,12 +1750,8 @@ class BattleMonitorApp:
             return
         now = time.monotonic()
         if self.scan_worker_active and self.active_scan_started_at and (now - self.active_scan_started_at) > 5.0:
-            # Abandon a stuck Tesseract worker. Its late result will be ignored
-            # because active_scan_tick is reset before the next scan starts.
-            self.scan_worker_active = False
-            self.active_scan_tick = 0
-            self.scan_status_var.set("OCR retrying…")
-            self.root.after(100, self.scan_once)
+            # A slow worker still owns the OCR subprocess. Never overlap it.
+            self.scan_status_var.set("OCR busy…")
         elif (not self.scan_worker_active) and self.last_scan_completed_at and (now - self.last_scan_completed_at) > 4.0:
             # Safety net for rare Tk scheduling stalls after long idle periods.
             self.scan_status_var.set("OCR resuming…")
@@ -1756,6 +1764,11 @@ class BattleMonitorApp:
         if self.scan_worker_active:
             # Do not start overlapping OCR jobs; Tesseract can be slow on some
             # machines. The polling loop will finish the active scan when ready.
+            self.scan_status_var.set("OCR busy…")
+            self.root.after(200, self.poll_scan_result)
+            return
+        if getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive():
+            self.scan_worker_active = True
             self.scan_status_var.set("OCR busy…")
             self.root.after(200, self.poll_scan_result)
             return
@@ -1804,6 +1817,7 @@ class BattleMonitorApp:
             args=(game_region, worker_name_regions, threshold, corrections, self.scan_tick, self.active_scan_auto_area, name_area_confirm, active_layout),
             daemon=True,
         )
+        self.scan_worker_thread = worker
         worker.start()
         self.root.after(50, self.poll_scan_result)
 
@@ -1813,16 +1827,22 @@ class BattleMonitorApp:
         try:
             scan_tick, results, worker_error = self.scan_result_queue.get_nowait()
         except queue.Empty:
+            if self.active_scan_tick == 0 and not (getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive()):
+                # The invalidated worker exited; its result may have been
+                # discarded during a layout change. Release the physical slot.
+                self.scan_worker_active = False
+                if self.running:
+                    self.root.after(100, self.scan_once)
+                return
             if self.running:
-                # If Tesseract hangs despite its timeout, do not leave the UI
-                # permanently stuck on "OCR scan running". Abandon this scan and
-                # start a fresh one; stale worker results are ignored by scan_tick.
                 if self.active_scan_started_at and (time.monotonic() - self.active_scan_started_at) > 7.0:
-                    self.scan_worker_active = False
-                    self.scan_status_var.set("OCR retrying…")
-                    self.root.after(250, self.scan_once)
-                    return
+                    self.scan_status_var.set("OCR busy…")
                 self.root.after(75, self.poll_scan_result)
+            return
+        if scan_tick != self.active_scan_tick:
+            self.scan_worker_active = False
+            if self.running:
+                self.root.after(100, self.scan_once)
             return
         self.finish_scan(scan_tick, results, worker_error)
 
@@ -2606,7 +2626,7 @@ class BattleMonitorApp:
                     area_img = Image.frombytes("RGB", shot.size, shot.rgb)
                     panels = self.detect_nameplate_regions_from_image(area_img)
                     if panels:
-                        for slot_idx, panel in enumerate(panels):
+                        for slot_idx, panel in enumerate(panels, start=1 if len(panels) >= 2 else 0):
                             variants = [
                                 (f"detected_panel_{variant_name}@{panel.x},{panel.y}", crop)
                                 for variant_name, crop in self.auto_panel_scan_variants(area_img, panel)
@@ -2647,7 +2667,13 @@ class BattleMonitorApp:
                         img = Image.frombytes("RGB", shot.size, shot.rgb)
                         scan_items.append((idx, [(source, img)]))
 
-                for idx, variants in scan_items:
+                remaining_calls = LIVE_OCR_CALL_LIMIT_PER_SCAN
+                for item_index, (idx, variants) in enumerate(scan_items):
+                    # Reserve capacity for later slots, even if this one is blank
+                    # and offers many panel-crop variants.
+                    slots_remaining = len(scan_items) - item_index
+                    slot_budget = remaining_calls // slots_remaining
+                    remaining_calls -= slot_budget
                     attempts = []
                     best = None
                     best_preset = ""
@@ -2658,7 +2684,13 @@ class BattleMonitorApp:
                         # responsive and avoids doing many slow Tesseract calls.
                         stop_slot = False
                         for source, img in variants:
-                            for attempt_count, attempt in enumerate(self.ocr.iter_text_attempts(img), start=1):
+                            # Spend this slot's reserved calls across its crop
+                            # variants, rather than starving a second panel.
+                            crop_calls = min(3, slot_budget)
+                            slot_budget -= crop_calls
+                            if not crop_calls:
+                                break
+                            for attempt in self.ocr.iter_text_attempts(img, live=True, max_calls=crop_calls):
                                 attempts.append(attempt)
                                 if attempt.text:
                                     match = self._match_auto_area_text(attempt.text, threshold, corrections, source) if auto_area_mode else self._match_precise_text(attempt.text, threshold, corrections, source)
@@ -2675,9 +2707,6 @@ class BattleMonitorApp:
                                         if best.score >= threshold or accepted_auto_panel:
                                             stop_slot = True
                                             break
-                                if attempt_count >= LIVE_OCR_ATTEMPT_LIMIT_PER_SLOT:
-                                    stop_slot = True
-                                    break
                             if stop_slot:
                                 break
                     except Exception as exc:
@@ -3996,6 +4025,7 @@ class BattleMonitorApp:
         }
 
     def apply_profile_payload(self, payload: dict) -> None:
+        self.invalidate_active_scan_for_layout_change()
         game = payload.get("game_region")
         self.game_region = Rect.from_dict(game) if game else None
         legacy_name_regions = [Rect.from_dict(r) for r in payload.get("name_regions", [])]
