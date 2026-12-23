@@ -121,6 +121,7 @@ WAITING_SCAN_INTERVAL_MS = 250
 FOLLOW_WINDOW_INTERVAL_MS = 300
 DEBUG_RENDER_INTERVAL_SEC = 2.5
 LIVE_OCR_ATTEMPT_LIMIT_PER_SLOT = 6
+LIVE_OCR_CALL_LIMIT_PER_SCAN = 9  # Blank/time-out text calls count across all slots.
 PREVIEW_REFRESH_EVERY_SCANS = 4
 MIN_MATCH_SCORE = 84
 # Name Area scans are intentionally stricter than precise Add Name crops.
@@ -334,6 +335,7 @@ class BattleMonitorApp:
         self.last_profile_save_time = 0.0
         self.last_docked_time = 0.0
         self.scan_worker_active = False
+        self.scan_worker_thread = None
         self.active_scan_tick = 0
         self.active_scan_started_at = 0.0
         self.last_scan_completed_at = 0.0
@@ -1193,7 +1195,7 @@ class BattleMonitorApp:
         started before that change captured the old regions and must not be
         allowed to render after the user switches between Singles and Doubles.
         """
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.active_scan_tick = 0
         try:
             while not self.scan_result_queue.empty():
@@ -1411,7 +1413,7 @@ class BattleMonitorApp:
             docked = True
         self.running = True
         self.tracking_button_text.set("Stop")
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.active_scan_tick = 0
         self.active_scan_started_at = 0.0
         self.last_scan_completed_at = time.monotonic()
@@ -1683,7 +1685,7 @@ class BattleMonitorApp:
         # Mark any in-flight OCR result as stale. The worker thread may still
         # finish later, but it will be ignored instead of updating the UI.
         self.active_scan_tick = 0
-        self.scan_worker_active = False
+        self.scan_worker_active = bool(getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive())
         self.scan_status_var.set("Stopped")
         if self.scan_watchdog_job:
             try:
@@ -1738,12 +1740,8 @@ class BattleMonitorApp:
             return
         now = time.monotonic()
         if self.scan_worker_active and self.active_scan_started_at and (now - self.active_scan_started_at) > 5.0:
-            # Abandon a stuck Tesseract worker. Its late result will be ignored
-            # because active_scan_tick is reset before the next scan starts.
-            self.scan_worker_active = False
-            self.active_scan_tick = 0
-            self.scan_status_var.set("OCR retrying…")
-            self.root.after(100, self.scan_once)
+            # A slow worker still owns the OCR subprocess. Never overlap it.
+            self.scan_status_var.set("OCR busy…")
         elif (not self.scan_worker_active) and self.last_scan_completed_at and (now - self.last_scan_completed_at) > 4.0:
             # Safety net for rare Tk scheduling stalls after long idle periods.
             self.scan_status_var.set("OCR resuming…")
@@ -1756,6 +1754,11 @@ class BattleMonitorApp:
         if self.scan_worker_active:
             # Do not start overlapping OCR jobs; Tesseract can be slow on some
             # machines. The polling loop will finish the active scan when ready.
+            self.scan_status_var.set("OCR busy…")
+            self.root.after(200, self.poll_scan_result)
+            return
+        if getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive():
+            self.scan_worker_active = True
             self.scan_status_var.set("OCR busy…")
             self.root.after(200, self.poll_scan_result)
             return
@@ -1804,6 +1807,7 @@ class BattleMonitorApp:
             args=(game_region, worker_name_regions, threshold, corrections, self.scan_tick, self.active_scan_auto_area, name_area_confirm, active_layout),
             daemon=True,
         )
+        self.scan_worker_thread = worker
         worker.start()
         self.root.after(50, self.poll_scan_result)
 
@@ -1813,16 +1817,22 @@ class BattleMonitorApp:
         try:
             scan_tick, results, worker_error = self.scan_result_queue.get_nowait()
         except queue.Empty:
+            if self.active_scan_tick == 0 and not (getattr(self, "scan_worker_thread", None) and self.scan_worker_thread.is_alive()):
+                # The invalidated worker exited; its result may have been
+                # discarded during a layout change. Release the physical slot.
+                self.scan_worker_active = False
+                if self.running:
+                    self.root.after(100, self.scan_once)
+                return
             if self.running:
-                # If Tesseract hangs despite its timeout, do not leave the UI
-                # permanently stuck on "OCR scan running". Abandon this scan and
-                # start a fresh one; stale worker results are ignored by scan_tick.
                 if self.active_scan_started_at and (time.monotonic() - self.active_scan_started_at) > 7.0:
-                    self.scan_worker_active = False
-                    self.scan_status_var.set("OCR retrying…")
-                    self.root.after(250, self.scan_once)
-                    return
+                    self.scan_status_var.set("OCR busy…")
                 self.root.after(75, self.poll_scan_result)
+            return
+        if scan_tick != self.active_scan_tick:
+            self.scan_worker_active = False
+            if self.running:
+                self.root.after(100, self.scan_once)
             return
         self.finish_scan(scan_tick, results, worker_error)
 
@@ -2647,6 +2657,7 @@ class BattleMonitorApp:
                         img = Image.frombytes("RGB", shot.size, shot.rgb)
                         scan_items.append((idx, [(source, img)]))
 
+                remaining_calls = LIVE_OCR_CALL_LIMIT_PER_SCAN
                 for idx, variants in scan_items:
                     attempts = []
                     best = None
@@ -2658,7 +2669,13 @@ class BattleMonitorApp:
                         # responsive and avoids doing many slow Tesseract calls.
                         stop_slot = False
                         for source, img in variants:
-                            for attempt_count, attempt in enumerate(self.ocr.iter_text_attempts(img), start=1):
+                            # Reserve a small number of real calls per crop and
+                            # a global budget even when Tesseract returns blank.
+                            slot_calls = min(3, remaining_calls)
+                            remaining_calls -= slot_calls
+                            if not slot_calls:
+                                break
+                            for attempt in self.ocr.iter_text_attempts(img, live=True, max_calls=slot_calls):
                                 attempts.append(attempt)
                                 if attempt.text:
                                     match = self._match_auto_area_text(attempt.text, threshold, corrections, source) if auto_area_mode else self._match_precise_text(attempt.text, threshold, corrections, source)
@@ -2675,9 +2692,6 @@ class BattleMonitorApp:
                                         if best.score >= threshold or accepted_auto_panel:
                                             stop_slot = True
                                             break
-                                if attempt_count >= LIVE_OCR_ATTEMPT_LIMIT_PER_SLOT:
-                                    stop_slot = True
-                                    break
                             if stop_slot:
                                 break
                     except Exception as exc:
